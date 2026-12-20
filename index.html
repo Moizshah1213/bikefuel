@@ -1,0 +1,481 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0b0f14">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<title>Bike Route</title>
+<style>
+  :root{--bg:#0b0f14;--card:#151b23;--line:#263140;--fg:#e8edf3;--dim:#8a97a8;--blue:#3b8bff;--red:#d64541;--green:#2fbf71}
+  *{box-sizing:border-box}
+  body{margin:0;padding:14px 16px 40px;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
+  h1{font-size:20px;margin:4px 0 12px}
+  .pills{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  .pill{padding:6px 10px;border-radius:99px;background:var(--card);border:1px solid var(--line);font-size:13px;color:var(--dim)}
+  .pill.ok{color:var(--green);border-color:var(--green)}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:10px 0}
+  button{font:inherit;padding:12px 14px;border:0;border-radius:10px;background:var(--blue);color:#fff;width:100%;margin:4px 0}
+  button.sec{background:#2a3442}
+  button.red{background:var(--red)}
+  button.res{background:#1f2832;text-align:left;font-size:14px}
+  input{font:inherit;width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:#0f151c;color:var(--fg);margin:4px 0}
+  .row{display:flex;gap:8px}
+  .row button{width:auto;flex:1}
+  .small{font-size:13px;color:var(--dim);line-height:1.5}
+  #big{font-size:22px;font-weight:600}
+</style>
+</head>
+<body>
+<h1>Bike Route</h1>
+
+<div class="pills">
+  <span class="pill" id="pBle">Bluetooth: nahi</span>
+  <span class="pill" id="pGps">GPS: nahi</span>
+  <span class="pill" id="pMap">Map data: nahi</span>
+</div>
+
+<div class="card">
+  <button id="btnBle">1. Bike meter connect karo</button>
+  <div class="small">Meter mein route screen kholo (button se), phir yahan connect karo.</div>
+</div>
+
+<div class="card">
+  <input id="dest" placeholder="Jagah ka naam ya 24.8607, 67.0011" autocomplete="off">
+  <button id="btnSearch">2. Jagah dhundo</button>
+  <div id="results"></div>
+  <div class="small">Google Maps se: jagah kholo, Share dabao, "Bike Route" chuno (app install karne ke baad).</div>
+</div>
+
+<div class="card">
+  <div class="small">Mehfooz jagahein</div>
+  <div class="row" id="places"></div>
+</div>
+
+<div class="card">
+  <div id="big">Route band</div>
+  <div class="small" id="info">-</div>
+  <div class="small" id="saveRow" hidden>
+    Is jagah ko save karo:
+    <div class="row">
+      <button class="sec" data-save="Ghar">Ghar</button>
+      <button class="sec" data-save="Uni">Uni</button>
+      <button class="sec" data-save="Kaam">Kaam</button>
+    </div>
+  </div>
+  <button id="btnStop" class="red">Route band karo</button>
+</div>
+
+<script>
+var SVC = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+var CHR = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+var RAD = Math.PI / 180, EARTH = 6371000;
+
+var dev = null, chr = null, wake = null, watchId = null;
+var pos = null, lastHeading = null;
+var route = null, dest = null, destName = '', navOn = false, lastIdx = 0;
+var q = [], pumping = false;
+var lastCycle = 0, lastReroute = 0, rerouting = false;
+var mapCache = null, fetchingMap = false, lastMapTry = 0;
+
+function $(id) { return document.getElementById(id); }
+function pill(id, text, ok) { var e = $(id); if (!e) return; e.textContent = text; e.className = 'pill' + (ok ? ' ok' : ''); }
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+function ascii(s) { return (s && /^[\x20-\x7E]+$/.test(s)) ? s : ''; }
+
+// ---------------- geometry ----------------
+function dist(a, b) {
+  var dx = (b[0] - a[0]) * RAD * Math.cos((a[1] + b[1]) / 2 * RAD) * EARTH;
+  var dy = (b[1] - a[1]) * RAD * EARTH;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+function bearing(a, b) {
+  var dx = (b[0] - a[0]) * Math.cos((a[1] + b[1]) / 2 * RAD), dy = b[1] - a[1];
+  return (Math.atan2(dx, dy) / RAD + 360) % 360;
+}
+function toLocal(p, o, headingDeg) {      // x dayen, y aage (meter)
+  var dx = (p[0] - o[0]) * RAD * Math.cos(o[1] * RAD) * EARTH;
+  var dy = (p[1] - o[1]) * RAD * EARTH;
+  var h = headingDeg * RAD;
+  return [dx * Math.cos(h) - dy * Math.sin(h), dx * Math.sin(h) + dy * Math.cos(h)];
+}
+function clipBox(a, b, m) {              // segment ko +-m ke dabbe mein kaato
+  var t0 = 0, t1 = 1, dx = b[0] - a[0], dy = b[1] - a[1];
+  var p = [-dx, dx, -dy, dy], qq = [a[0] + m, m - a[0], a[1] + m, m - a[1]];
+  for (var i = 0; i < 4; i++) {
+    if (p[i] === 0) { if (qq[i] < 0) return null; }
+    else {
+      var r = qq[i] / p[i];
+      if (p[i] < 0) { if (r > t1) return null; if (r > t0) t0 = r; }
+      else { if (r < t0) return null; if (r < t1) t1 = r; }
+    }
+  }
+  return [[a[0] + t0 * dx, a[1] + t0 * dy], [a[0] + t1 * dx, a[1] + t1 * dy]];
+}
+function q5(v) { return Math.max(-127, Math.min(127, Math.round(v / 5))) & 255; }
+
+// ---------------- route ----------------
+var MOD = { 'straight': 0, 'slight right': 1, 'right': 2, 'sharp right': 3, 'uturn': 4, 'sharp left': 5, 'left': 6, 'slight left': 7 };
+
+function buildRoute(j) {
+  var r = j.routes[0], coords = r.geometry.coordinates, cum = [0];
+  for (var i = 1; i < coords.length; i++) cum.push(cum[i - 1] + dist(coords[i - 1], coords[i]));
+  var steps = [];
+  (r.legs || []).forEach(function (leg) {
+    (leg.steps || []).forEach(function (st) {
+      var m = st.maneuver;
+      if (!m || m.type === 'depart') return;
+      var code = 0;
+      if (m.type === 'arrive') code = 8;
+      else if (m.modifier && MOD[m.modifier] !== undefined) code = MOD[m.modifier];
+      if (code === 0) return;
+      var best = 0, bd = 1e12;
+      for (var k = 0; k < coords.length; k++) { var d = dist(coords[k], m.location); if (d < bd) { bd = d; best = k; } }
+      steps.push({ at: cum[best], code: code, name: code === 8 ? 'Manzil' : ascii(st.name) });
+    });
+  });
+  return { coords: coords, cum: cum, total: cum[cum.length - 1], dur: r.duration || 0, steps: steps };
+}
+
+function locate(p) {
+  var c = route.coords, cum = route.cum, best = null;
+  function scan(a, b) {
+    for (var j = a; j <= b; j++) {
+      var A = c[j], B = c[j + 1], segLen = cum[j + 1] - cum[j], t = 0;
+      if (segLen > 0.01) {
+        var k = Math.cos(A[1] * RAD), dx = (B[0] - A[0]) * k, dy = B[1] - A[1];
+        t = ((p[0] - A[0]) * k * dx + (p[1] - A[1]) * dy) / (dx * dx + dy * dy);
+        t = Math.max(0, Math.min(1, t));
+      }
+      var d = dist(p, [A[0] + (B[0] - A[0]) * t, A[1] + (B[1] - A[1]) * t]);
+      if (!best || d < best.off) best = { j: j, off: d, prog: cum[j] + t * segLen };
+    }
+  }
+  scan(Math.max(0, lastIdx - 3), Math.min(c.length - 2, lastIdx + 60));
+  if (best.off > 80) scan(0, c.length - 2);
+  lastIdx = best.j;
+  return best;
+}
+
+// ---------------- map data (OpenStreetMap, Overpass) ----------------
+function maybeFetchMap() {
+  if (fetchingMap || !pos) return;
+  var now = Date.now();
+  if (mapCache && dist([pos.lon, pos.lat], mapCache.center) < 120 && now - mapCache.t < 120000) return;
+  if (now - lastMapTry < 15000) return;
+  lastMapTry = now;
+  fetchingMap = true;
+  var a = '(around:450,' + pos.lat + ',' + pos.lon + ')';
+  var query = '[out:json][timeout:20];(' +
+    'way["highway"~"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|motorway_link|trunk_link|primary_link|secondary_link)$"]' + a + ';' +
+    'node["name"]["shop"]' + a + ';' +
+    'node["name"]["amenity"~"^(restaurant|fast_food|cafe|fuel|bank|pharmacy|hospital|clinic|school|college|university|mosque|marketplace|police|atm)$"]' + a + ';' +
+    'node["name"]["tourism"]' + a + ';);out geom tags;';
+  fetch('https://overpass-api.de/api/interpreter', { method: 'POST', body: 'data=' + encodeURIComponent(query) })
+    .then(function (r) { return r.json(); })
+    .then(function (j) { mapCache = parseOverpass(j, [pos.lon, pos.lat]); pill('pMap', 'Map data: ' + mapCache.ways.length + ' sadkein', true); })
+    .catch(function (e) { pill('pMap', 'Map data: masla', false); })
+    .then(function () { fetchingMap = false; });
+}
+
+function parseOverpass(j, center) {
+  var ways = [], pois = [], seen = {};
+  (j.elements || []).forEach(function (el) {
+    var t = el.tags || {};
+    if (el.type === 'way' && el.geometry && t.highway) {
+      var h = t.highway.replace('_link', ''), cls = (h === 'motorway' || h === 'trunk' || h === 'primary') ? 2 : (h === 'secondary' || h === 'tertiary') ? 1 : 0;
+      ways.push({ cls: cls, pts: el.geometry.map(function (g) { return [g.lon, g.lat]; }) });
+    } else if (el.type === 'node' && t.name) {
+      var nm = ascii(t['name:en']) || ascii(t.name);
+      if (nm && !seen[nm]) { seen[nm] = 1; pois.push({ p: [el.lon, el.lat], name: nm }); }
+    }
+  });
+  return { center: center, t: Date.now(), ways: ways, pois: pois };
+}
+
+// ---------------- packets ----------------
+function composeAll() {
+  var speedKmh = pos && pos.speed != null && pos.speed > 0 ? pos.speed * 3.6 : 0;
+  var u8 = function (v) { return Math.max(0, Math.min(255, Math.round(v))); };
+
+  if (!navOn || !route || !pos) {
+    var h = new Uint8Array(13);
+    h[0] = 0xB1; h[1] = 255; h[8] = u8(speedKmh);
+    return { list: [h], off: 0 };
+  }
+
+  var p = [pos.lon, pos.lat], loc = locate(p), c = route.coords, cum = route.cum;
+  var heading = lastHeading != null ? lastHeading : bearing(c[loc.j], c[loc.j + 1]);
+
+  // aage ka route (meter, local)
+  var pts = [[0, 0]];
+  for (var k = loc.j + 1; k < c.length; k++) {
+    pts.push(toLocal(c[k], p, heading));
+    if (cum[k] - loc.prog > 520) break;
+  }
+  if (pts.length > 30) {
+    var o = [];
+    for (var i = 0; i < 30; i++) o.push(pts[Math.round(i * (pts.length - 1) / 29)]);
+    pts = o;
+  }
+
+  // agla mod
+  var turn = 255, dTurn = 0, nm = '';
+  for (var s = 0; s < route.steps.length; s++) {
+    if (route.steps[s].at > loc.prog + 3) { turn = route.steps[s].code; dTurn = route.steps[s].at - loc.prog; nm = route.steps[s].name; break; }
+  }
+  var rem = Math.max(0, route.total - loc.prog);
+  var eta = route.total > 0 && route.dur > 0 ? Math.max(rem > 30 ? 1 : 0, Math.round(rem / route.total * route.dur / 60)) : 0;
+  nm = nm.slice(0, 24);
+
+  var list = [];
+
+  // sadkein (2 hisson mein)
+  if (mapCache) {
+    var segs = [];
+    mapCache.ways.forEach(function (w) {
+      for (var i = 0; i < w.pts.length - 1; i++) {
+        var a = toLocal(w.pts[i], p, heading), b = toLocal(w.pts[i + 1], p, heading);
+        var cl = clipBox(a, b, 600);
+        if (!cl) continue;
+        a = cl[0]; b = cl[1];
+        if ((a[0] < -380 && b[0] < -380) || (a[0] > 380 && b[0] > 380) || (a[1] > 380 && b[1] > 380) || (a[1] < -220 && b[1] < -220)) continue;
+        segs.push({ c: w.cls, a: a, b: b, d: Math.hypot((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) });
+      }
+    });
+    segs.sort(function (u, v) { return u.d - v.d; });
+    segs = segs.slice(0, 96);
+    for (var part = 0; part < 2; part++) {
+      var sl = segs.slice(part * 48, part * 48 + 48);
+      if (part === 1 && !sl.length) break;
+      var rb = new Uint8Array(3 + sl.length * 5);
+      rb[0] = 0xB2; rb[1] = part; rb[2] = sl.length;
+      sl.forEach(function (sg, n) {
+        rb[3 + 5 * n] = sg.c; rb[4 + 5 * n] = q5(sg.a[0]); rb[5 + 5 * n] = q5(sg.a[1]); rb[6 + 5 * n] = q5(sg.b[0]); rb[7 + 5 * n] = q5(sg.b[1]);
+      });
+      list.push(rb);
+    }
+
+    // dukanon ke naam: route ke qareeb, aage
+    var cand = [];
+    mapCache.pois.forEach(function (po) {
+      var l = toLocal(po.p, p, heading);
+      if (l[1] < -20 || l[1] > 420 || Math.abs(l[0]) > 300) return;
+      var bestD = 1e9, side = 1;
+      for (var i = 0; i + 1 < pts.length; i++) {
+        var ax = pts[i][0], ay = pts[i][1], bx = pts[i + 1][0], by = pts[i + 1][1];
+        var vx = bx - ax, vy = by - ay, L2 = vx * vx + vy * vy, t = L2 > 0 ? ((l[0] - ax) * vx + (l[1] - ay) * vy) / L2 : 0;
+        t = Math.max(0, Math.min(1, t));
+        var d = Math.hypot(l[0] - (ax + t * vx), l[1] - (ay + t * vy));
+        if (d < bestD) { bestD = d; side = (vx * (l[1] - ay) - vy * (l[0] - ax)) > 0 ? 0 : 1; }
+      }
+      if (bestD >= 14 && bestD <= 70) cand.push({ x: l[0], y: l[1], side: side, name: po.name, d: bestD });
+    });
+    cand.sort(function (u, v) { return u.y - v.y; });
+    var chosen = [];
+    cand.forEach(function (cd) { if (chosen.length < 4 && chosen.every(function (z) { return Math.abs(z.y - cd.y) > 55; })) chosen.push(cd); });
+    var size = 2;
+    chosen.forEach(function (cd) { cd.t = cd.name.length > 12 ? cd.name.slice(0, 11) + '.' : cd.name; size += 4 + cd.t.length; });
+    var lb = new Uint8Array(size);
+    lb[0] = 0xB3; lb[1] = chosen.length;
+    var w = 2;
+    chosen.forEach(function (cd) {
+      lb[w++] = q5(cd.x); lb[w++] = q5(cd.y); lb[w++] = cd.side; lb[w++] = cd.t.length;
+      for (var i = 0; i < cd.t.length; i++) lb[w++] = cd.t.charCodeAt(i);
+    });
+    list.push(lb);
+  }
+
+  // asal packet (sab se aakhir mein)
+  var dt = Math.min(65535, Math.round(dTurn)), rm = Math.min(65535, Math.round(rem / 10));
+  var mb = new Uint8Array(13 + nm.length + pts.length * 2);
+  mb[0] = 0xB1; mb[1] = turn; mb[2] = dt & 255; mb[3] = dt >> 8; mb[4] = rm & 255; mb[5] = rm >> 8;
+  mb[6] = pts.length; mb[7] = 1; mb[8] = u8(speedKmh); mb[9] = eta & 255; mb[10] = eta >> 8;
+  mb[11] = Math.round(heading / 2) & 255; mb[12] = nm.length;
+  for (var n = 0; n < nm.length; n++) mb[13 + n] = nm.charCodeAt(n);
+  var base = 13 + nm.length;
+  pts.forEach(function (pt, i) { mb[base + 2 * i] = q5(pt[0]); mb[base + 2 * i + 1] = q5(pt[1]); });
+  list.push(mb);
+
+  return { list: list, off: loc.off, turn: turn, dTurn: dTurn, rem: rem, eta: eta, heading: heading, name: nm };
+}
+
+// ---------------- Bluetooth ----------------
+async function attach() {
+  var srv = await dev.gatt.connect();
+  var svc = await srv.getPrimaryService(SVC);
+  chr = await svc.getCharacteristic(CHR);
+  pill('pBle', 'Bluetooth: jura', true);
+}
+async function reconnectLoop() {
+  while (dev && !chr) {
+    try { await attach(); return; } catch (e) { await sleep(3000); }
+  }
+}
+async function connectBle() {
+  try {
+    dev = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'BikeMeter' }], optionalServices: [SVC] });
+    dev.addEventListener('gattserverdisconnected', function () {
+      chr = null; q = []; pill('pBle', 'Bluetooth: toot gaya', false); reconnectLoop();
+    });
+    await attach();
+    startGps();
+  } catch (e) { pill('pBle', 'Bluetooth: ' + e.message, false); }
+}
+function enqueue(buf) {
+  if (buf[0] === 0xB1) q = q.filter(function (b) { return b[0] !== 0xB1; });
+  q.push(buf);
+  pump();
+}
+async function pump() {
+  if (pumping || !chr) return;
+  pumping = true;
+  while (q.length && chr) {
+    var b = q.shift();
+    try { await chr.writeValueWithResponse(b); }
+    catch (e) { try { await chr.writeValue(b); } catch (e2) { break; } }
+  }
+  pumping = false;
+}
+
+function cycle() {
+  lastCycle = Date.now();
+  if (!chr || q.length > 5) return;
+  var r = composeAll();
+  r.list.forEach(enqueue);
+  if (navOn && r.rem !== undefined) {
+    $('big').textContent = r.turn === 255 ? 'Seedha chalo' : Math.round(r.dTurn) + ' m';
+    $('info').textContent = (r.name ? r.name + ' | ' : '') + 'baqi ' + (r.rem / 1000).toFixed(1) + ' km | ' + r.eta + ' min | route se ' + Math.round(r.off) + ' m door';
+    if (r.off > 60 && Date.now() - lastReroute > 8000) reroute();
+  }
+}
+
+// ---------------- GPS ----------------
+function startGps() {
+  if (watchId !== null) return;
+  if (!navigator.geolocation) { pill('pGps', 'GPS: nahi mila', false); return; }
+  watchId = navigator.geolocation.watchPosition(function (p) {
+    var c = p.coords;
+    pos = { lat: c.latitude, lon: c.longitude, acc: c.accuracy, speed: c.speed };
+    if (c.heading != null && !isNaN(c.heading) && c.speed != null && c.speed > 1.5) lastHeading = c.heading;
+    pill('pGps', 'GPS: ' + Math.round(c.accuracy) + ' m', true);
+    maybeFetchMap();
+    if (Date.now() - lastCycle > 1100) cycle();
+  }, function (e) { pill('pGps', 'GPS: ' + e.message, false); }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+}
+
+// ---------------- search / route ----------------
+function coordsFrom(text) {
+  var m = text.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/) || text.match(/[?&]q=(-?\d+\.\d+),(-?\d+\.\d+)/) || text.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if (m) return [parseFloat(m[1]), parseFloat(m[2])];
+  m = text.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+  return m ? [parseFloat(m[1]), parseFloat(m[2])] : null;
+}
+async function search(autoPick) {
+  var qy = $('dest').value.trim(), box = $('results');
+  box.innerHTML = '';
+  if (!qy) return;
+  var cc = coordsFrom(qy);
+  if (cc) { pickDest(cc[0], cc[1], qy); return; }
+  try {
+    var url = 'https://nominatim.openstreetmap.org/search?format=json&limit=6&q=' + encodeURIComponent(qy);
+    if (pos) url += '&viewbox=' + (pos.lon - 0.6) + ',' + (pos.lat + 0.6) + ',' + (pos.lon + 0.6) + ',' + (pos.lat - 0.6);
+    var list = await (await fetch(url)).json();
+    if (!list.length) { box.textContent = 'Kuch nahi mila'; return; }
+    if (autoPick) { pickDest(parseFloat(list[0].lat), parseFloat(list[0].lon), list[0].display_name); return; }
+    list.forEach(function (it) {
+      var b = document.createElement('button');
+      b.className = 'res'; b.textContent = it.display_name;
+      b.onclick = function () { pickDest(parseFloat(it.lat), parseFloat(it.lon), it.display_name); };
+      box.appendChild(b);
+    });
+  } catch (e) { box.textContent = 'Search masla: ' + e.message; }
+}
+async function fetchRoute() {
+  var url = 'https://router.project-osrm.org/route/v1/driving/' + pos.lon + ',' + pos.lat + ';' + dest[0] + ',' + dest[1] + '?overview=full&geometries=geojson&steps=true';
+  var j = await (await fetch(url)).json();
+  if (j.code !== 'Ok') throw new Error('route nahi mila');
+  route = buildRoute(j); lastIdx = 0;
+}
+async function pickDest(lat, lon, name) {
+  $('results').innerHTML = '';
+  startGps();
+  if (!pos) {
+    $('big').textContent = 'GPS ka intezar...';
+    for (var i = 0; i < 40 && !pos; i++) await sleep(500);
+    if (!pos) { $('big').textContent = 'GPS nahi mila'; return; }
+  }
+  dest = [lon, lat]; destName = name;
+  try {
+    $('big').textContent = 'Route nikal raha hun...';
+    await fetchRoute();
+    navOn = true;
+    try { wake = await navigator.wakeLock.request('screen'); } catch (e) { }
+    $('saveRow').hidden = false;
+    maybeFetchMap();
+    cycle();
+  } catch (e) { $('big').textContent = 'Route masla: ' + e.message; }
+}
+async function reroute() {
+  if (rerouting || !dest || !pos) return;
+  rerouting = true; lastReroute = Date.now();
+  try { await fetchRoute(); } catch (e) { }
+  rerouting = false;
+}
+function stopRoute() {
+  navOn = false; route = null; dest = null;
+  if (wake) { try { wake.release(); } catch (e) { } wake = null; }
+  $('big').textContent = 'Route band'; $('info').textContent = '-'; $('saveRow').hidden = true;
+  cycle();
+}
+
+// ---------------- mehfooz jagahein ----------------
+function loadPlaces() { try { return JSON.parse(localStorage.getItem('places') || '{}'); } catch (e) { return {}; } }
+function drawPlaces() {
+  var pl = loadPlaces(), box = $('places');
+  box.innerHTML = '';
+  ['Ghar', 'Uni', 'Kaam'].forEach(function (n) {
+    var b = document.createElement('button');
+    b.className = 'sec'; b.textContent = pl[n] ? n : n + ' (khali)';
+    b.onclick = function () { if (pl[n]) pickDest(pl[n][0], pl[n][1], n); };
+    box.appendChild(b);
+  });
+}
+function savePlace(n) {
+  if (!dest) return;
+  var pl = loadPlaces(); pl[n] = [dest[1], dest[0]];
+  try { localStorage.setItem('places', JSON.stringify(pl)); } catch (e) { }
+  drawPlaces();
+}
+
+// ---------------- Google Maps se Share ----------------
+function handleShare() {
+  var sp = new URLSearchParams(location.search);
+  var text = [sp.get('title'), sp.get('text'), sp.get('url')].filter(Boolean).join('\n');
+  if (!text) return;
+  var cc = coordsFrom(text);
+  if (cc) { pickDest(cc[0], cc[1], 'Share ki hui jagah'); return; }
+  var lines = text.replace(/https?:\/\/\S+/g, '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
+  if (lines.length) { $('dest').value = lines[0]; search(true); }
+}
+
+// ---------------- start ----------------
+function init() {
+  $('btnBle').onclick = connectBle;
+  $('btnSearch').onclick = function () { search(false); };
+  $('btnStop').onclick = stopRoute;
+  $('dest').addEventListener('keydown', function (e) { if (e.key === 'Enter') search(false); });
+  document.querySelectorAll('[data-save]').forEach(function (b) { b.onclick = function () { savePlace(b.getAttribute('data-save')); }; });
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && navOn && !wake) { navigator.wakeLock.request('screen').then(function (w) { wake = w; }).catch(function () { }); }
+  });
+  drawPlaces();
+  setInterval(function () { if (Date.now() - lastCycle > 1300) cycle(); }, 1300);
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () { });
+  handleShare();
+}
+if (typeof window !== 'undefined' && document.getElementById('btnBle')) init();
+</script>
+</body>
+</html>
